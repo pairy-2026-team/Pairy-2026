@@ -173,3 +173,92 @@ export async function connectSerial(onLine: (line: string) => void, onClose: (re
     },
   };
 }
+
+// =============================================================
+//  블루투스(BLE) 연결 — 펌웨어 setupBle() 의 Nordic UART Service
+//    키링 -> 웹: TX 특성(6e400003-…)에 알림으로 줄 조각을 보냄 -> 이어 붙여서 줄 단위로 onLine
+//    크롬 · 엣지 (PC, 안드로이드)에서 됨. 아이폰 사파리는 Web Bluetooth 가 없어서 안 됨
+//    팀원 펌웨어가 다른 UUID 를 쓰면 아래 세 값을 그 값으로 바꾸면 됨
+// =============================================================
+export const NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+export const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // 키링 -> 웹 (notify)
+
+type BleCharacteristic = EventTarget & {
+  value: DataView | null;
+  startNotifications(): Promise<BleCharacteristic>;
+  stopNotifications(): Promise<BleCharacteristic>;
+};
+type BleDevice = EventTarget & {
+  name?: string;
+  gatt?: {
+    connected: boolean;
+    connect(): Promise<{ getPrimaryService(uuid: string): Promise<{ getCharacteristic(uuid: string): Promise<BleCharacteristic> }> }>;
+    disconnect(): void;
+  };
+};
+type BluetoothLike = {
+  requestDevice(o: { filters: { services?: string[]; namePrefix?: string }[]; optionalServices?: string[] }): Promise<BleDevice>;
+};
+
+export const bluetoothSupported = () => typeof navigator !== "undefined" && "bluetooth" in navigator;
+
+export function bluetoothErrorMessage(e: unknown) {
+  const name = (e as { name?: string })?.name ?? "";
+  const msg = String((e as { message?: string })?.message ?? e);
+  if (name === "NotFoundError" && /cancel|chooser/i.test(msg)) return "키링을 고르지 않았어요. 다시 눌러서 Pairy-로 시작하는 기기를 골라 주세요.";
+  if (/adapter|Bluetooth is (off|not available)|globally disabled/i.test(msg)) return "컴퓨터(폰)의 블루투스가 꺼져 있어요. 켜고 다시 시도해 주세요.";
+  if (name === "NotFoundError") return "블루투스 키링을 찾지 못했어요. 키링 전원을 켜고, 펌웨어에 블루투스(PAIRY_BLE)가 켜져 있는지 확인해 주세요.";
+  if (name === "NetworkError") return "키링과 연결하지 못했어요. 키링을 가까이 두고 다시 시도해 주세요. (다른 폰이나 탭에 이미 연결돼 있으면 끊어 주세요)";
+  if (name === "SecurityError") return "이 주소에서는 블루투스 연결이 막혀 있어요. https 또는 localhost 에서 열어 주세요.";
+  if (name === "NotSupportedError" || /UUID|service/i.test(msg))
+    return "이 기기에는 Pairy 블루투스 서비스가 없어요. 키링 펌웨어가 Nordic UART(6e400001-…)를 쓰는지 확인해 주세요.";
+  return msg;
+}
+
+export async function connectBluetooth(onLine: (line: string) => void, onClose: (reason?: string) => void): Promise<SerialConnection & { name: string }> {
+  const bt = (navigator as unknown as { bluetooth: BluetoothLike }).bluetooth;
+  // Pairy- 이름이나 NUS 서비스를 가진 기기만 목록에 보이게
+  const device = await bt.requestDevice({
+    filters: [{ services: [NUS_SERVICE] }, { namePrefix: "Pairy" }, { namePrefix: "Pariy" }],
+    optionalServices: [NUS_SERVICE],
+  });
+  if (!device.gatt) throw new Error("이 기기는 블루투스 연결(GATT)을 지원하지 않아요.");
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(NUS_SERVICE);
+  const tx = await service.getCharacteristic(NUS_TX);
+
+  let stopped = false;
+  let buf = "";
+  const decoder = new TextDecoder(); // 한글이 조각 사이에서 잘려도 stream 모드로 이어 붙임
+  const onValue = () => {
+    if (!tx.value) return;
+    buf += decoder.decode(tx.value, { stream: true });
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? "";
+    for (const l of lines) if (l.trim()) onLine(l);
+    if (buf.length > 4000) buf = "";
+  };
+  const onDisconnected = () => {
+    tx.removeEventListener("characteristicvaluechanged", onValue);
+    if (!stopped) onClose("키링 블루투스 연결이 끊겼어요. 다시 연결해 주세요.");
+  };
+  tx.addEventListener("characteristicvaluechanged", onValue);
+  device.addEventListener("gattserverdisconnected", onDisconnected);
+  await tx.startNotifications();
+
+  return {
+    name: device.name ?? "Pairy",
+    async close() {
+      stopped = true;
+      tx.removeEventListener("characteristicvaluechanged", onValue);
+      device.removeEventListener("gattserverdisconnected", onDisconnected);
+      try {
+        await tx.stopNotifications();
+      } catch {
+        /* 이미 끊김 */
+      }
+      if (device.gatt?.connected) device.gatt.disconnect();
+      onClose();
+    },
+  };
+}
