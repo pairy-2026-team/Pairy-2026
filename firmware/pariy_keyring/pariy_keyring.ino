@@ -25,6 +25,15 @@
 //   - 키링은 로그인을 못 하므로 공개 키(anon key) + 기기 비밀키로 보냄.
 //     서버 함수가 비밀키를 확인한 뒤에만 그 키링 주인의 데이터를 바꿈.
 //
+//  ★ 블루투스(BLE) — USB 없이 웹 /monitor 에 연결
+//   - ESP32-C3 는 BLE 만 지원 (예전 블루투스 시리얼 SPP 는 안 됨)
+//   - 표준 "Nordic UART Service"(NUS)로 시리얼과 똑같은 줄을 보냄 -> 웹은 같은 해석 코드를 씀
+//   - 블루투스 이름: Pairy-XXXX (보드마다 다른 4자리). 끊기면 다시 광고해서 재연결 가능
+//   - 끄려면 아래 PAIRY_BLE 를 0 으로
+//   - ⚠️ BLE 를 켜면 코드가 커서 기본 저장 공간(1.3MB)을 넘음 ->
+//     Arduino IDE > Tools > Partition Scheme = "Huge APP (3MB No OTA/1MB SPIFFS)" 로 바꿔야 업로드됨
+//     (안 바꾸면 "Sketch too big" 에러. BLE 가 필요 없으면 PAIRY_BLE 를 0 으로)
+//
 //  ★ 웹 시리얼 모니터 (/monitor)
 //   - 0.1초마다 "@{...}" 로 시작하는 데이터 한 줄을 출력 (X·Y·Z · 합 g · 홀센서 · 상태 · 낙상 횟수 …)
 //   - 웹 페이지가 이 줄만 골라 읽어서 그래프로 보여 줌. 사람이 읽는 1초 로그는 그대로
@@ -51,7 +60,17 @@
 #define PAIRY_ONLINE 0
 #endif
 
-#define FIRMWARE_VERSION "pairy-keyring-3"
+#define FIRMWARE_VERSION "pairy-keyring-4"
+
+// ----- 블루투스(BLE) 켜기/끄기 -----
+#ifndef PAIRY_BLE
+#define PAIRY_BLE 1
+#endif
+#if PAIRY_BLE
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#endif
 
 // ----- 핀 번호 (배선과 반드시 같아야 함) -----
 const int PIN_SDA  = 6;  // MPU-6050 SDA
@@ -118,6 +137,84 @@ const unsigned long TELEMETRY_MS = 100;  // 웹 시리얼 모니터용 데이터
 
 WebServer server(80);
 
+// =============================================================
+//  블루투스(BLE): Nordic UART Service 로 한 줄씩 보내기
+// =============================================================
+#if PAIRY_BLE
+const char *NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const char *NUS_RX      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";  // 웹 -> 키링 (지금은 안 씀)
+const char *NUS_TX      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";  // 키링 -> 웹 (알림)
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleTx = nullptr;
+volatile bool bleConnected = false;
+char bleName[16] = "Pairy";
+
+class BleCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *s) override {
+    bleConnected = false;
+    s->getAdvertising()->start();  // 끊기면 다시 광고 -> 웹에서 다시 연결 가능
+  }
+};
+
+void setupBle() {
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(bleName, sizeof(bleName), "Pairy-%04X", (unsigned)((mac >> 32) & 0xFFFF));
+  BLEDevice::init(bleName);
+  BLEDevice::setMTU(185);  // 한 번에 보내는 양을 늘려서 한 줄이 1~2번에 감
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new BleCallbacks());
+  BLEService *svc = bleServer->createService(NUS_SERVICE);
+  bleTx = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY);
+  bleTx->addDescriptor(new BLE2902());
+  svc->createCharacteristic(NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(NUS_SERVICE);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+}
+
+// 한 줄을 MTU 크기로 잘라서 보냄 (웹이 조각을 다시 이어 붙임)
+void bleSendLine(const char *s, size_t n) {
+  if (!bleConnected || !bleTx) return;
+  uint16_t mtu = bleServer->getPeerMTU(bleServer->getConnId());
+  size_t chunk = mtu > 23 ? mtu - 3 : 20;
+  if (chunk > 180) chunk = 180;
+  for (size_t i = 0; i < n; i += chunk) {
+    size_t len = (n - i < chunk) ? n - i : chunk;
+    bleTx->setValue((uint8_t *)(s + i), len);
+    bleTx->notify();
+  }
+}
+#endif
+
+// 시리얼 + 블루투스로 같이 출력 (Log.print / Log.println). 줄이 끝날 때마다 블루투스로 보냄
+//   ⚠️ loop() 에서만 사용. 인터넷 작업(netTask)은 Serial 을 그대로 씀 (두 작업이 한 줄 버퍼를 같이 쓰지 않게)
+class DualLog : public Print {
+ public:
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+#if PAIRY_BLE
+    if (c == '\r') return 1;
+    if (c == '\n') {
+      buf[len++] = '\n';
+      bleSendLine(buf, len);
+      len = 0;
+    } else if (len < sizeof(buf) - 2) {
+      buf[len++] = (char)c;
+    }
+#endif
+    return 1;
+  }
+  using Print::write;
+
+ private:
+  char buf[256];
+  size_t len = 0;
+};
+DualLog Log;
+
 // ===== 서버 연결: 키링 -> 서버로 보낼 일 (loop 가 넣고 netTask 가 꺼내 보냄) =====
 enum NetEvent : uint8_t { EV_DETECTED, EV_CANCEL, EV_EMERGENCY, EV_RESOLVE, EV_MEET };
 struct NetMsg {
@@ -146,7 +243,7 @@ void netSend(NetEvent ev, bool test = false) {
 #if PAIRY_ONLINE
   if (!netQueue) return;
   NetMsg m = {ev, test, alertGen};
-  if (xQueueSend(netQueue, &m, 0) != pdTRUE) Serial.println("(서버 전송 대기열이 가득 참)");
+  if (xQueueSend(netQueue, &m, 0) != pdTRUE) Log.println("(서버 전송 대기열이 가득 참)");
 #endif
 }
 
@@ -201,11 +298,11 @@ void startAlert(const char *why, bool test = false) {
   alertTime = millis();
   alertGen++;
   fallCount++;
-  Serial.print(">>> 낙상 경고 시작: ");
-  Serial.println(why);
-  Serial.print(">>> ");
-  Serial.print(cancelMs / 1000);
-  Serial.println("초 안에 BOOT 버튼을 누르면 취소됩니다");
+  Log.print(">>> 낙상 경고 시작: ");
+  Log.println(why);
+  Log.print(">>> ");
+  Log.print(cancelMs / 1000);
+  Log.println("초 안에 BOOT 버튼을 누르면 취소됩니다");
   netSend(EV_DETECTED, test);
 }
 
@@ -214,14 +311,14 @@ void backToNormal(const char *how, bool notify) {
   bool wasAlert = (state == ST_ALERT || state == ST_EMERGENCY);
   state = ST_NORMAL;
   lowCount = 0;
-  Serial.print(">>> 경고 해제: ");
-  Serial.println(how);
+  Log.print(">>> 경고 해제: ");
+  Log.println(how);
   if (notify && wasAlert) netSend(ev);
 }
 
 void goEmergency(bool notify) {
   state = ST_EMERGENCY;
-  Serial.println("!!! 응급 상황: 취소되지 않아 팸에게 도움을 요청합니다 !!!");
+  Log.println("!!! 응급 상황: 취소되지 않아 팸에게 도움을 요청합니다 !!!");
   if (notify) netSend(EV_EMERGENCY);
 }
 
@@ -257,7 +354,7 @@ void updateFall(float mag, unsigned long now) {
       if (lowCount >= FREEFALL_SAMPLES) {
         state = ST_FALLING;
         fallTime = now;
-        Serial.println("... 떨어지는 중");
+        Log.println("... 떨어지는 중");
       }
       break;
 
@@ -265,7 +362,7 @@ void updateFall(float mag, unsigned long now) {
       if (mag > impactG) {
         state = ST_CHECK_STILL;
         impactTime = now;
-        Serial.println("... 충격 감지, 2초간 움직임 확인");
+        Log.println("... 충격 감지, 2초간 움직임 확인");
       } else if (now - fallTime > IMPACT_WINDOW_MS) {
         state = ST_NORMAL;  // 충격이 없었으면 무시
         lowCount = 0;
@@ -276,7 +373,7 @@ void updateFall(float mag, unsigned long now) {
       unsigned long t = now - impactTime;
       if (t < SETTLE_MS) break;  // 튕기는 시간은 무시
       if (fabs(mag - 1.0f) > MOVE_G) {
-        Serial.println("... 다시 움직여서 낙상 아님");
+        Log.println("... 다시 움직여서 낙상 아님");
         state = ST_NORMAL;
         lowCount = 0;
       } else if (t > SETTLE_MS + STILL_MS) {
@@ -316,9 +413,9 @@ void updateHall(unsigned long now) {
   if (magnet && !magnetOn) {
     friendCount++;
     friendShowUntil = now + 2000;
-    Serial.print("*** 친구 키링 연결! 누적 ");
-    Serial.print(friendCount);
-    Serial.println("번");
+    Log.print("*** 친구 키링 연결! 누적 ");
+    Log.print(friendCount);
+    Log.println("번");
     netSend(EV_MEET);
   }
   magnetOn = magnet;
@@ -539,9 +636,9 @@ void setupNet() {
   netState = NET_WIFI_WAIT;
   // TLS(https)는 메모리를 많이 써서 스택을 넉넉히
   xTaskCreate(netTask, "pairy-net", 16384, nullptr, 1, nullptr);
-  Serial.print("서버 연결: 와이파이 ");
-  Serial.print(WIFI_SSID);
-  Serial.println(" 에 접속 중...");
+  Log.print("서버 연결: 와이파이 ");
+  Log.print(WIFI_SSID);
+  Log.println(" 에 접속 중...");
 }
 #endif  // PAIRY_ONLINE
 
@@ -668,7 +765,7 @@ void printTelemetry(unsigned long now) {
            "\"falls\":%lu,\"steps\":%lu,\"friends\":%lu,\"mpu\":%d,\"impact\":%.2f}",
            lastAx, lastAy, lastAz, lastMag, magnetOn ? 1 : 0, stateCode(), countdown,
            fallCount, steps, friendCount, mpuOk ? 1 : 0, (float)impactG);
-  Serial.println(buf);
+  Log.println(buf);
 }
 
 // ===== 시작 =====
@@ -695,17 +792,24 @@ void setup() {
 #if PAIRY_ONLINE
   setupNet();
 #endif
+#if PAIRY_BLE
+  setupBle();
+#endif
 
-  Serial.println();
-  Serial.println("===== Pariy 키링 시작 =====");
-  Serial.println(mpuOk ? "MPU-6050 정상" : "MPU-6050 연결 안 됨! 배선 확인");
-  Serial.print("와이파이: ");
-  Serial.print(AP_SSID);
-  Serial.print(" / 비밀번호: ");
-  Serial.println(AP_PASS);
-  Serial.print("스마트폰 주소: http://");
-  Serial.println(WiFi.softAPIP());
-  Serial.println(PAIRY_ONLINE ? "서버 연결 모드" : "오프라인 모드 (secrets.h 없음)");
+  Log.println();
+  Log.println("===== Pariy 키링 시작 =====");
+  Log.println(mpuOk ? "MPU-6050 정상" : "MPU-6050 연결 안 됨! 배선 확인");
+  Log.print("와이파이: ");
+  Log.print(AP_SSID);
+  Log.print(" / 비밀번호: ");
+  Log.println(AP_PASS);
+  Log.print("스마트폰 주소: http://");
+  Log.println(WiFi.softAPIP());
+  Log.println(PAIRY_ONLINE ? "서버 연결 모드" : "오프라인 모드 (secrets.h 없음)");
+#if PAIRY_BLE
+  Log.print("블루투스 이름: ");
+  Log.println(bleName);
+#endif
 }
 
 // ===== 반복 =====
@@ -741,10 +845,10 @@ void loop() {
 
   if (now - lastPrint >= 1000) {  // 1초마다 상태 출력
     lastPrint = now;
-    Serial.print("상태=");     Serial.print(stateName());
-    Serial.print(" | 걸음=");  Serial.print(steps);
-    Serial.print(" | 친구=");  Serial.print(friendCount);
-    Serial.print(" | 가속도="); Serial.print(lastMag, 2);
-    Serial.print(" | 서버=");  Serial.println(netText());
+    Log.print("상태=");     Log.print(stateName());
+    Log.print(" | 걸음=");  Log.print(steps);
+    Log.print(" | 친구=");  Log.print(friendCount);
+    Log.print(" | 가속도="); Log.print(lastMag, 2);
+    Log.print(" | 서버=");  Log.println(netText());
   }
 }

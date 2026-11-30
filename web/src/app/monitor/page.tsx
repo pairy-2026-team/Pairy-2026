@@ -1,9 +1,12 @@
 "use client";
 
 // =============================================================
-//  키링 시리얼 모니터 (/monitor)  — PC 크롬 · 엣지 전용
+//  키링 시리얼 모니터 (/monitor)  — 크롬 · 엣지 전용
 //
-//  키링을 USB로 꽂고 [시리얼 연결] -> 포트 고르기 -> 0.1초마다 들어오는 값을 보여 줌
+//  연결 방법 두 가지 (보이는 화면과 해석은 같음)
+//    USB:      [USB 연결] -> 포트 고르기 (PC)
+//    블루투스: [블루투스 연결] -> Pairy-XXXX 고르기 (PC · 안드로이드, 펌웨어 PAIRY_BLE)
+//  0.1초마다 들어오는 값을 보여 줌
 //    - X · Y · Z 가속도, 합해진 g (그래프)
 //    - 홀센서: 친구 키링(자석)이 맞대져 있는지
 //    - 낙상 감지 횟수, 지금 상태 (낙상 감지 중이면 빨간 배너 + 남은 초)
@@ -16,7 +19,18 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { connectSerial, parseTelemetry, serialErrorMessage, serialSupported, type KeyringState, type SerialConnection, type Telemetry } from "@/lib/serial";
+import {
+  bluetoothErrorMessage,
+  bluetoothSupported,
+  connectBluetooth,
+  connectSerial,
+  parseTelemetry,
+  serialErrorMessage,
+  serialSupported,
+  type KeyringState,
+  type SerialConnection,
+  type Telemetry,
+} from "@/lib/serial";
 import { cx } from "@/components/ui";
 
 const HISTORY = 150; // 그래프에 보이는 샘플 수 (0.1초 x 150 = 15초)
@@ -26,7 +40,14 @@ const FREEFALL_G_TEXT = 0.3; // 팀원 펌웨어 자유낙하 기준
 const TEXT_ALERT_MS = 5_000; // 팀원 펌웨어(상태 값 없음): 낙상 숫자가 오르면 LED 처럼 5초 '낙상 감지 중'
 const HALL_KEY = "pairy-monitor-hall-invert";
 
-type Conn = { t: "idle" } | { t: "connecting" } | { t: "serial" } | { t: "demo" } | { t: "error"; msg: string };
+type Conn =
+  | { t: "idle" }
+  | { t: "connecting"; via: "usb" | "ble" }
+  | { t: "serial" }
+  | { t: "ble"; name: string }
+  | { t: "demo" }
+  | { t: "error"; msg: string };
+type Support = { usb: boolean; ble: boolean };
 type Sample = { g: number; at: number };
 
 const STATE_UI: Record<KeyringState, { label: string; tone: "ok" | "warn" | "danger"; icon: string }> = {
@@ -43,7 +64,7 @@ export default function MonitorPage() {
   const [history, setHistory] = useState<Sample[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
   const [showRaw, setShowRaw] = useState(true); // 숫자 데이터 줄도 로그에 (끄면 사람이 읽는 로그만)
-  const [supported, setSupported] = useState(true);
+  const [supported, setSupported] = useState<Support>({ usb: true, ble: true });
   const [hallInvert, setHallInvert] = useState(false); // 홀센서 1/0 뜻 뒤집기 (모듈마다 반대)
   const connRef = useRef<SerialConnection | null>(null);
   const showRawRef = useRef(true);
@@ -56,7 +77,7 @@ export default function MonitorPage() {
   // 서버 렌더링 때는 navigator 가 없어서 화면이 뜬 뒤에 확인
   useEffect(() => {
     const t = setTimeout(() => {
-      setSupported(serialSupported());
+      setSupported({ usb: serialSupported(), ble: bluetoothSupported() });
       try {
         setHallInvert(localStorage.getItem(HALL_KEY) === "1");
       } catch {
@@ -116,15 +137,32 @@ export default function MonitorPage() {
     setLogs([]);
   };
 
+  const onClosed = (reason?: string) => {
+    connRef.current = null;
+    setConn(reason ? { t: "error", msg: reason } : { t: "idle" });
+  };
+
+  const connectBle = async () => {
+    demo.stop();
+    if (connRef.current) await connRef.current.close();
+    reset();
+    setConn({ t: "connecting", via: "ble" });
+    try {
+      const c = await connectBluetooth(onLine, onClosed);
+      connRef.current = c;
+      setConn({ t: "ble", name: c.name });
+      addLog(`[블루투스 연결됨] ${c.name} · 키링 데이터를 기다리는 중…`);
+    } catch (e) {
+      setConn({ t: "error", msg: bluetoothErrorMessage(e) });
+    }
+  };
+
   const connect = async () => {
     demo.stop();
     reset();
-    setConn({ t: "connecting" });
+    setConn({ t: "connecting", via: "usb" });
     try {
-      connRef.current = await connectSerial(onLine, (reason) => {
-        connRef.current = null;
-        setConn(reason ? { t: "error", msg: reason } : { t: "idle" });
-      });
+      connRef.current = await connectSerial(onLine, onClosed);
       setConn({ t: "serial" });
       addLog("[연결됨] 115200bps · 키링 데이터를 기다리는 중…");
     } catch (e) {
@@ -156,7 +194,7 @@ export default function MonitorPage() {
     [],
   );
 
-  const live = conn.t === "serial" || conn.t === "demo";
+  const live = conn.t === "serial" || conn.t === "ble" || conn.t === "demo";
   const noData = live && !tel;
 
   return (
@@ -178,10 +216,17 @@ export default function MonitorPage() {
             <>
               <button
                 onClick={connect}
-                disabled={!supported || conn.t === "connecting"}
+                disabled={!supported.usb || conn.t === "connecting"}
                 className="grad-primary h-12 rounded-full px-6 text-[15px] font-bold text-white disabled:opacity-40"
               >
-                {conn.t === "connecting" ? "포트 고르는 중…" : "시리얼 연결"}
+                {conn.t === "connecting" && conn.via === "usb" ? "포트 고르는 중…" : "USB 연결"}
+              </button>
+              <button
+                onClick={connectBle}
+                disabled={!supported.ble || conn.t === "connecting"}
+                className="grad-primary h-12 rounded-full px-6 text-[15px] font-bold text-white disabled:opacity-40"
+              >
+                {conn.t === "connecting" && conn.via === "ble" ? "키링 찾는 중…" : "블루투스 연결"}
               </button>
               <button onClick={startDemo} className="glass h-12 rounded-full px-5 text-[15px] font-bold text-ink-2">
                 데모 데이터
@@ -261,21 +306,33 @@ export default function MonitorPage() {
 }
 
 // ---------------------------------------------------------------
-function ConnStatus({ conn, supported, noData }: { conn: Conn; supported: boolean; noData: boolean }) {
+function ConnStatus({ conn, supported, noData }: { conn: Conn; supported: Support; noData: boolean }) {
   let text: string | null = null;
   let bad = false;
-  if (!supported) {
-    text = "이 브라우저는 시리얼 연결을 지원하지 않아요. PC의 크롬 또는 엣지에서 열어 주세요. (폰 · 사파리 · 파이어폭스 안 됨)";
+  if (!supported.usb && !supported.ble) {
+    text = "이 브라우저는 USB · 블루투스 연결을 지원하지 않아요. 크롬 또는 엣지에서 열어 주세요. (아이폰 · 사파리 · 파이어폭스 안 됨)";
     bad = true;
   } else if (conn.t === "error") {
     text = conn.msg;
     bad = true;
   } else if (noData) {
-    text = "연결됐어요. 숫자가 안 나오면 아래 로그를 보세요. 'x= y= z=' 가 있는 줄이나 '@{' 줄이 와야 그래프가 그려져요. (보드 설정 'USB CDC On Boot = Enabled' 도 확인)";
+    text =
+      conn.t === "ble"
+        ? "블루투스로 연결됐어요. 숫자가 안 나오면 키링 펌웨어가 블루투스로 데이터를 보내는지(PAIRY_BLE) 확인해 주세요."
+        : "연결됐어요. 숫자가 안 나오면 아래 로그를 보세요. 'x= y= z=' 가 있는 줄이나 '@{' 줄이 와야 그래프가 그려져요. (보드 설정 'USB CDC On Boot = Enabled' 도 확인)";
   } else if (conn.t === "idle") {
-    text = "키링을 USB로 연결하고 [시리얼 연결]을 눌러 포트를 골라 주세요. Arduino IDE 시리얼 모니터는 닫아 주세요.";
+    text = [
+      supported.usb && "USB: 키링을 꽂고 [USB 연결] → 포트 고르기 (Arduino IDE 시리얼 모니터는 닫기)",
+      supported.ble && "블루투스: 키링 전원을 켜고 [블루투스 연결] → Pairy-로 시작하는 기기 고르기",
+      !supported.usb && "이 기기에서는 USB 연결이 안 돼요 (PC 크롬 · 엣지만)",
+      !supported.ble && "이 브라우저에서는 블루투스 연결이 안 돼요",
+    ]
+      .filter(Boolean)
+      .join("  ·  ");
   } else if (conn.t === "serial") {
-    text = "키링과 연결됨 · 0.1초마다 갱신";
+    text = "USB로 키링과 연결됨 · 0.1초마다 갱신";
+  } else if (conn.t === "ble") {
+    text = `블루투스로 ${conn.name} 와 연결됨 · 0.1초마다 갱신`;
   } else if (conn.t === "demo") {
     text = "데모 데이터를 보여 주는 중이에요 (실제 키링 아님)";
   }
